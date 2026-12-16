@@ -1,0 +1,443 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audio to text</title>
+<style>
+body{font-family:serif;max-width:40em;margin:2em auto;padding:0 1em}
+button,select,input{font-family:inherit;font-size:inherit}
+#drop{display:block;border:1px solid;padding:1em}
+#drop.over{border-style:dashed}
+progress{width:100%}
+#transcript time{margin-right:1em}
+#transcript.plain p{display:inline}
+#transcript.plain time{display:none}
+@media print{.noprint,#setup,#status,.toolbar{display:none}}
+</style>
+</head>
+<body>
+
+<p class="noprint">Transcribe an audio or video file. It is processed in your browser and is not uploaded.</p>
+
+<div id="setup">
+  <label id="drop" for="file">
+    <input id="file" type="file" accept="audio/*,video/*" hidden>
+    <span id="drop-title">Drop a file here, or click to choose one.</span>
+    <span id="drop-hint">MP3, WAV, M4A, FLAC, OGG, MP4, WebM.</span>
+  </label>
+
+  <p><label>Model:
+    <select id="model">
+      <option value="onnx-community/whisper-tiny">Tiny (fastest, roughest)</option>
+      <option value="onnx-community/whisper-base" selected>Base (balanced)</option>
+      <option value="onnx-community/whisper-small">Small (most accurate, slowest)</option>
+    </select>
+  </label></p>
+
+  <p><label>Spoken language: <select id="language"></select></label></p>
+
+  <p><label>Output:
+    <select id="task">
+      <option value="transcribe">Same language</option>
+      <option value="translate">Translate to English</option>
+    </select>
+  </label></p>
+
+  <p>
+    <button id="go" disabled>Transcribe</button>
+    <button id="cancel" hidden>Cancel</button>
+  </p>
+</div>
+
+<div id="status" hidden>
+  <progress id="bar" max="1"></progress>
+  <p id="msg"></p>
+  <p id="preview"></p>
+</div>
+
+<div id="result" hidden>
+  <hr class="noprint">
+  <p class="toolbar">
+    <label><input type="checkbox" id="times" checked> Timestamps</label>
+    <button data-act="copy">Copy</button>
+    <button data-act="txt">TXT</button>
+    <button data-act="docx">DOCX</button>
+    <button data-act="srt">SRT</button>
+    <button data-act="vtt">VTT</button>
+    <button data-act="pdf">Print / PDF</button>
+  </p>
+  <div id="transcript"></div>
+</div>
+
+<hr class="noprint">
+<p class="noprint"><small>The speech model downloads once and is cached. Accuracy depends on the model size and the recording quality.</small></p>
+
+<!-- Worker source: runs the model off the main thread so the page stays responsive. -->
+<script type="text/plain" id="worker-src">
+import * as T from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1';
+T.env.allowLocalModels = false;
+
+let current = { model: null, device: null, transcriber: null };
+let gpuBroken = false;
+
+async function pickDevice() {
+  if (gpuBroken || !('gpu' in navigator)) return 'wasm';
+  try { return (await navigator.gpu.requestAdapter()) ? 'webgpu' : 'wasm'; } catch { return 'wasm'; }
+}
+
+async function load(model) {
+  let device = await pickDevice();
+  if (current.transcriber && current.model === model && current.device === device) return current;
+  if (current.transcriber) { try { await current.transcriber.dispose(); } catch {} }
+  current = { model: null, device: null, transcriber: null };
+  const progress_callback = (p) =>
+    self.postMessage({ type: 'download', status: p.status, file: p.file, progress: p.progress });
+  let transcriber = null;
+  if (device === 'webgpu') {
+    try {
+      transcriber = await T.pipeline('automatic-speech-recognition', model, {
+        device: 'webgpu',
+        dtype: { encoder_model: 'fp32', decoder_model_merged: 'q4' },
+        progress_callback,
+      });
+    } catch (err) { gpuBroken = true; device = 'wasm'; }
+  }
+  if (!transcriber) {
+    transcriber = await T.pipeline('automatic-speech-recognition', model, {
+      device: 'wasm', dtype: 'q8', progress_callback,
+    });
+  }
+  current = { model, device, transcriber };
+  return current;
+}
+
+async function run(job) {
+  const { transcriber, device } = await load(job.model);
+  self.postMessage({ type: 'start', device });
+  // 30 s windows with 5 s overlap on each side advance 20 s at a time (16 kHz samples).
+  const windows = 1 + Math.ceil(Math.max(0, job.audio.length - 480000) / 320000);
+  let finished = 0;
+  const options = {
+    chunk_length_s: 30, stride_length_s: 5, return_timestamps: true,
+    language: job.language, task: job.task,
+  };
+  if (T.WhisperTextStreamer) {
+    try {
+      options.streamer = new T.WhisperTextStreamer(transcriber.tokenizer, {
+        skip_prompt: true,
+        callback_function: (text) => self.postMessage({ type: 'partial', text }),
+        on_finalize: () => {
+          finished += 1;
+          self.postMessage({ type: 'progress', value: Math.min(0.99, finished / windows) });
+        },
+      });
+    } catch {}
+  }
+  return transcriber(job.audio, options);
+}
+
+self.onmessage = async (event) => {
+  const job = event.data;
+  try {
+    let output;
+    try { output = await run(job); }
+    catch (err) {
+      if (current.device !== 'webgpu') throw err;
+      gpuBroken = true;
+      self.postMessage({ type: 'note', text: 'GPU run failed. Retrying on CPU.' });
+      output = await run(job);
+    }
+    self.postMessage({ type: 'done', text: output.text || '', chunks: output.chunks || [] });
+  } catch (err) {
+    self.postMessage({ type: 'error', message: String((err && err.message) || err) });
+  }
+};
+</script>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const LANGS = { en:'English', es:'Spanish', fr:'French', de:'German', it:'Italian', pt:'Portuguese',
+  nl:'Dutch', sv:'Swedish', pl:'Polish', uk:'Ukrainian', ru:'Russian', el:'Greek', tr:'Turkish',
+  ar:'Arabic', he:'Hebrew', hi:'Hindi', zh:'Chinese', ja:'Japanese', ko:'Korean', id:'Indonesian',
+  vi:'Vietnamese', th:'Thai' };
+for (const [code, name] of Object.entries(LANGS)) $('language').add(new Option(name, code));
+
+let file = null, worker = null, busy = false, segments = [], duration = 0, live = '';
+
+/* ---------- file selection ---------- */
+function pickFile(f) {
+  if (!f || busy) return;
+  file = f;
+  $('drop-title').textContent = f.name;
+  $('drop-hint').textContent = (f.size / 1048576).toFixed(1) + ' MB. Click to choose a different file.';
+  $('go').disabled = false;
+}
+$('file').addEventListener('change', (e) => pickFile(e.target.files[0]));
+const drop = $('drop');
+['dragenter', 'dragover'].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', (e) => pickFile(e.dataTransfer.files[0]));
+
+/* ---------- audio decoding: Whisper needs 16 kHz mono Float32 ---------- */
+async function decode(f) {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new Ctx({ sampleRate: 16000 });
+  try {
+    const buf = await ctx.decodeAudioData(await f.arrayBuffer());
+    if (buf.sampleRate !== 16000) {           // browser ignored the requested rate
+      const off = new OfflineAudioContext(1, Math.ceil(buf.duration * 16000), 16000);
+      const src = off.createBufferSource();
+      src.buffer = buf; src.connect(off.destination); src.start();
+      const rendered = await off.startRendering();
+      return { audio: rendered.getChannelData(0).slice(), duration: buf.duration };
+    }
+    const n = buf.length, out = new Float32Array(n), ch = buf.numberOfChannels;
+    for (let c = 0; c < ch; c++) {
+      const d = buf.getChannelData(c);
+      for (let i = 0; i < n; i++) out[i] += d[i];
+    }
+    if (ch > 1) for (let i = 0; i < n; i++) out[i] /= ch;
+    return { audio: out, duration: buf.duration };
+  } finally { ctx.close(); }
+}
+
+/* ---------- worker plumbing ---------- */
+function getWorker() {
+  if (worker) return worker;
+  const blob = new Blob([$('worker-src').textContent], { type: 'text/javascript' });
+  worker = new Worker(URL.createObjectURL(blob), { type: 'module' });
+  worker.onmessage = onWorkerMessage;
+  worker.onerror = (e) => fail(e.message || 'The transcription worker failed to start.');
+  return worker;
+}
+
+function setStatus(text, value) {
+  $('msg').textContent = text;
+  if (value == null) $('bar').removeAttribute('value'); else $('bar').value = value;
+}
+
+function setBusy(state) {
+  busy = state;
+  $('go').disabled = state || !file;
+  $('cancel').hidden = !state;
+  ['model', 'language', 'task', 'file'].forEach((id) => { $(id).disabled = state; });
+  if (state) $('status').hidden = false;
+}
+
+function fail(message) {
+  setBusy(false);
+  setStatus('Something went wrong: ' + message, 0);
+}
+
+function onWorkerMessage(e) {
+  const m = e.data;
+  if (m.type === 'download') {
+    if (m.status === 'progress' && m.file) {
+      const pct = m.progress || 0;
+      setStatus('Downloading model (first run only): ' + m.file + ' ' + Math.round(pct) + '%', pct / 100);
+    }
+  } else if (m.type === 'start') {
+    setStatus('Transcribing on ' + (m.device === 'webgpu' ? 'GPU (WebGPU)' : 'CPU (WebAssembly, slower)') + '…', null);
+  } else if (m.type === 'progress') {
+    $('bar').value = m.value;
+  } else if (m.type === 'partial') {
+    live = (live + m.text).slice(-160);
+    $('preview').textContent = '… ' + live;
+  } else if (m.type === 'note') {
+    $('msg').textContent = m.text;
+  } else if (m.type === 'done') {
+    segments = buildSegments(m);
+    render();
+    setBusy(false);
+    $('status').hidden = true;
+    $('result').hidden = false;
+  } else if (m.type === 'error') {
+    fail(m.message);
+  }
+}
+
+async function start() {
+  if (!file || busy) return;
+  setBusy(true);
+  live = '';
+  $('preview').textContent = '';
+  $('result').hidden = true;
+  setStatus('Decoding audio…', null);
+  let decoded;
+  try {
+    decoded = await decode(file);
+  } catch (err) {
+    fail('this browser could not decode that file (' + (err.message || err) + ').');
+    return;
+  }
+  if (!busy) return;                           // cancelled while decoding
+  duration = decoded.duration;
+  setStatus('Loading model…', null);
+  getWorker().postMessage(
+    { audio: decoded.audio, model: $('model').value, language: $('language').value, task: $('task').value },
+    [decoded.audio.buffer]
+  );
+}
+
+$('go').addEventListener('click', start);
+$('cancel').addEventListener('click', () => {
+  if (worker) { worker.terminate(); worker = null; }
+  setBusy(false);
+  setStatus('Cancelled.', 0);
+});
+
+/* ---------- transcript ---------- */
+function buildSegments(m) {
+  const raw = m.chunks.length ? m.chunks : [{ timestamp: [0, duration], text: m.text }];
+  const out = [];
+  raw.forEach((c, i) => {
+    const text = (c.text || '').trim();
+    if (!text) return;
+    const start = c.timestamp[0] ?? 0;
+    const next = raw[i + 1] ? raw[i + 1].timestamp[0] : null;
+    const end = c.timestamp[1] ?? next ?? duration;
+    out.push({ start, end: Math.max(end, start), text });
+  });
+  return out;
+}
+
+const pad = (n) => String(n).padStart(2, '0');
+function short(t) {
+  const s = Math.floor(t), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return (h ? h + ':' + pad(m) : m) + ':' + pad(s % 60);
+}
+function clock(t, sep) {
+  const ms = Math.max(0, Math.round(t * 1000));
+  return pad(Math.floor(ms / 3600000)) + ':' + pad(Math.floor((ms % 3600000) / 60000)) + ':' +
+    pad(Math.floor((ms % 60000) / 1000)) + sep + String(ms % 1000).padStart(3, '0');
+}
+
+function render() {
+  const box = $('transcript');
+  box.textContent = '';
+  for (const s of segments) {
+    const p = document.createElement('p');
+    const t = document.createElement('time');
+    t.textContent = short(s.start);
+    p.append(t, document.createTextNode(s.text + ' '));
+    box.append(p);
+  }
+  box.classList.toggle('plain', !$('times').checked);
+}
+$('times').addEventListener('change', render);
+
+/* ---------- exports ---------- */
+const lines = () => $('times').checked
+  ? segments.map((s) => '[' + short(s.start) + '] ' + s.text)
+  : [segments.map((s) => s.text).join(' ')];
+const asText = () => lines().join('\n');
+const asSrt = () => segments.map((s, i) =>
+  (i + 1) + '\n' + clock(s.start, ',') + ' --> ' + clock(s.end, ',') + '\n' + s.text + '\n').join('\n');
+const asVtt = () => 'WEBVTT\n\n' + segments.map((s) =>
+  clock(s.start, '.') + ' --> ' + clock(s.end, '.') + '\n' + xml(s.text) + '\n').join('\n');
+
+function xml(s) {
+  return s.replace(/[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function crc32(bytes) {
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) {
+    let c = (crc ^ bytes[i]) & 0xFF;
+    for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xEDB88320 : c >>> 1;
+    crc = (crc >>> 8) ^ c;
+  }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+// Minimal ZIP writer (stored, no compression), enough for a valid .docx.
+function zip(files, type) {
+  const enc = new TextEncoder(), parts = [], central = [];
+  let offset = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name), data = enc.encode(f.text), crc = crc32(data);
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);
+    local.setUint16(6, 0x0800, true);
+    local.setUint16(12, 0x21, true);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, data.length, true);
+    local.setUint32(22, data.length, true);
+    local.setUint16(26, name.length, true);
+    const cd = new DataView(new ArrayBuffer(46));
+    cd.setUint32(0, 0x02014b50, true);
+    cd.setUint16(4, 20, true);
+    cd.setUint16(6, 20, true);
+    cd.setUint16(8, 0x0800, true);
+    cd.setUint16(14, 0x21, true);
+    cd.setUint32(16, crc, true);
+    cd.setUint32(20, data.length, true);
+    cd.setUint32(24, data.length, true);
+    cd.setUint16(28, name.length, true);
+    cd.setUint32(42, offset, true);
+    parts.push(local.buffer, name, data);
+    central.push(cd.buffer, name);
+    offset += 30 + name.length + data.length;
+  }
+  const cdSize = central.reduce((n, p) => n + p.byteLength, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true);
+  end.setUint16(10, files.length, true);
+  end.setUint32(12, cdSize, true);
+  end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end.buffer], { type });
+}
+
+function asDocx() {
+  const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const body = lines().map((l) =>
+    '<w:p><w:r><w:t xml:space="preserve">' + xml(l) + '</w:t></w:r></w:p>').join('');
+  return zip([
+    { name: '[Content_Types].xml', text: head +
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+      '<Default Extension="xml" ContentType="application/xml"/>' +
+      '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
+      '</Types>' },
+    { name: '_rels/.rels', text: head +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
+      '</Relationships>' },
+    { name: 'word/document.xml', text: head +
+      '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+      body + '<w:sectPr/></w:body></w:document>' },
+  ], 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+}
+
+function save(blob, ext) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = (file ? file.name.replace(/\.[^.]+$/, '') : 'transcript') + '.' + ext;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+const text = (s) => new Blob([s], { type: 'text/plain;charset=utf-8' });
+document.querySelector('.toolbar').addEventListener('click', async (e) => {
+  const act = e.target.dataset && e.target.dataset.act;
+  if (!act) return;
+  if (act === 'copy') {
+    await navigator.clipboard.writeText(asText());
+    const old = e.target.textContent;
+    e.target.textContent = 'Copied';
+    setTimeout(() => { e.target.textContent = old; }, 1200);
+  } else if (act === 'txt') save(text(asText()), 'txt');
+  else if (act === 'srt') save(text(asSrt()), 'srt');
+  else if (act === 'vtt') save(text(asVtt()), 'vtt');
+  else if (act === 'docx') save(asDocx(), 'docx');
+  else if (act === 'pdf') window.print();
+});
+</script>
+</body>
+</html>
